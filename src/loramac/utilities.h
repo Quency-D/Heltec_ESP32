@@ -60,6 +60,8 @@ Maintainer: Miguel Luis and Gregory Cristian
 #ifndef __UTILITIES_H__
 #define __UTILITIES_H__
 
+#include "esp_attr.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
