@@ -1,20 +1,22 @@
 #include "Arduino.h"
 #include "LoRaWan_APP.h"
+#include "HT_SSD1306Wire.h"
+#include <Wire.h>
 
 #include <ctype.h>
 #include <errno.h>
+#include <esp_rom_crc.h>
 #include <limits.h>
+#include <nvs.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(HELTEC_RC32) && defined(WIFI_LORA_32_V3)
+#if defined(WIFI_LORA_32_V4) && defined(WIFI_LORA_32_V4_R8)
 #error "LoRaTxSerialControl detected conflicting board macros."
-#elif defined(HELTEC_RC32) || defined(WIFI_LORA_32_V3)
-#define LORA_TX_TEST_SUPPORTED_BOARD 1
-#else
-#error "LoRaTxSerialControl supports only Heltec RC32 and WiFi LoRa 32(V3)."
+#elif !defined(WIFI_LORA_32_V4) && !defined(WIFI_LORA_32_V4_R8)
+#error "LoRaTxSerialControl supports only WiFi LoRa 32(V4) and WiFi LoRa 32(V4 R8)."
 #endif
 
 static constexpr size_t SERIAL_LINE_BUFFER_SIZE = 128;
@@ -56,25 +58,67 @@ static constexpr bool LORA_IQ_INVERSION_ON = false;
 static constexpr uint32_t RADIO_TX_TIMEOUT_MS = 3000;
 static constexpr uint32_t INVALID_TX_FREQUENCY_HZ = TEST_FREQ_MAX_HZ + 1;
 
+static constexpr char CONFIG_NAMESPACE[] = "loratxserial";
+static constexpr char CONFIG_KEY[] = "config";
+static constexpr uint8_t CONFIG_VERSION = 1;
+
+// Keep the stored fields fixed-width and padding-free. Validate the hop byte
+// before treating it as a boolean.
 struct LoRaTestConfig {
   uint32_t frequency;
-  uint8_t bandwidth;
-  int8_t txPower;
   uint32_t txIntervalMs;
-  bool hoppingEnabled;
   uint32_t hopMinFrequency;
   uint32_t hopMaxFrequency;
+  uint8_t version;
+  uint8_t bandwidth;
+  int8_t txPower;
+  uint8_t hoppingEnabled;
 };
 
-static LoRaTestConfig testConfig = {
+struct StoredTxConfig {
+  LoRaTestConfig config;
+  uint32_t crc;
+};
+
+static_assert(sizeof(LoRaTestConfig) == 20 && sizeof(StoredTxConfig) == 24,
+              "Unexpected LoRa TX config layout");
+
+static constexpr LoRaTestConfig DEFAULT_CONFIG = {
     DEFAULT_FREQUENCY_HZ,
-    DEFAULT_BANDWIDTH,
-    DEFAULT_TX_POWER_DBM,
     DEFAULT_TX_INTERVAL_MS,
-    DEFAULT_HOPPING_ENABLED,
     DEFAULT_HOP_MIN_HZ,
     DEFAULT_HOP_MAX_HZ,
+    CONFIG_VERSION,
+    DEFAULT_BANDWIDTH,
+    DEFAULT_TX_POWER_DBM,
+    DEFAULT_HOPPING_ENABLED,
 };
+
+static LoRaTestConfig testConfig = DEFAULT_CONFIG;
+static bool configSaved = false;
+
+static constexpr uint8_t OLED_ADDRESS = 0x3C;
+static constexpr uint32_t OLED_CLOCK_HZ = 500000;
+
+class TxConfigOled : public SSD1306Wire {
+ public:
+  TxConfigOled() : SSD1306Wire(OLED_ADDRESS, OLED_CLOCK_HZ, SDA_OLED, SCL_OLED,
+                               GEOMETRY_128_64, RST_OLED) {}
+
+  bool responds() const {
+    Wire.beginTransmission(OLED_ADDRESS);
+    return Wire.endTransmission() == 0;
+  }
+
+  // init() calls this after resetting the panel, before writing the frame buffer.
+  bool connect() override {
+    return Wire.begin(SDA_OLED, SCL_OLED, OLED_CLOCK_HZ) && responds();
+  }
+};
+
+static TxConfigOled configOled;
+static bool oledReady = false;
+static bool displayDirty = true;
 
 static RadioEvents_t RadioEvents;
 static char txpacket[TX_PACKET_BUFFER_SIZE];
@@ -84,13 +128,16 @@ static bool discardSerialUntilEol = false;
 
 static uint32_t txNumber = 0;
 static uint32_t lastTxEndTime = 0;
+static uint32_t lastTxFrequency = 0;
 static bool txTestRunning = true;
 static bool txInProgress = false;
 static bool sendImmediately = true;
 static bool txConfigDirty = false;
 
-static void OnTxDone(void);
-static void OnTxTimeout(void);
+static uint32_t configCrc(const LoRaTestConfig &config);
+static bool isValidConfig(const LoRaTestConfig &config);
+static bool commitConfig(const LoRaTestConfig &next);
+static void finishTx(void);
 static void applyTxConfig(void);
 static void processSerialInput(void);
 static void processSerialCommand(char *command);
@@ -182,76 +229,130 @@ static uint32_t getHopChannelCount(uint32_t minFrequency,
   return (maxFrequency - minFrequency) / HOP_STEP_HZ + 1;
 }
 
-static bool setTestFrequency(uint32_t frequency) {
-  if (!isValidTestFrequency(frequency)) {
-    return false;
-  }
-  testConfig.frequency = frequency;
-  return true;
-}
-
 static uint16_t getTestBandwidthKhz(uint8_t bandwidth) {
   return LORA_BANDWIDTH_KHZ[bandwidth];
 }
 
-static bool setTestBandwidth(uint32_t bandwidth) {
-  if (bandwidth > TEST_BANDWIDTH_MAX) {
+static bool isValidTxPower(long power) {
+  return power >= TEST_TX_POWER_MIN_DBM && power <= TEST_TX_POWER_MAX_DBM;
+}
+
+static bool isValidInterval(uint32_t intervalMs) {
+  return intervalMs >= TEST_INTERVAL_MIN_MS && intervalMs <= TEST_INTERVAL_MAX_MS;
+}
+
+static bool isValidHopRange(uint32_t minHz, uint32_t maxHz, bool enabled) {
+  return minHz <= maxHz && isValidTestFrequency(minHz) &&
+         isValidTestFrequency(maxHz) &&
+         (!enabled || getHopChannelCount(minHz, maxHz) >= 2);
+}
+
+static bool isValidConfig(const LoRaTestConfig &config) {
+  return config.version == CONFIG_VERSION &&
+         config.bandwidth <= TEST_BANDWIDTH_MAX &&
+         isValidTxPower(config.txPower) &&
+         isValidInterval(config.txIntervalMs) &&
+         isValidTestFrequency(config.frequency) &&
+         config.hoppingEnabled <= 1 &&
+         isValidHopRange(config.hopMinFrequency, config.hopMaxFrequency,
+                         config.hoppingEnabled);
+}
+
+static uint32_t configCrc(const LoRaTestConfig &config) {
+  return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&config),
+                          sizeof(config));
+}
+
+// Only a missing namespace/key is a normal first boot. Leave bad data intact.
+static bool loadConfig(void) {
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &handle);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+  if (err != ESP_OK) return false;
+
+  StoredTxConfig stored = {};
+  size_t length = sizeof(stored);
+  err = nvs_get_blob(handle, CONFIG_KEY, &stored, &length);
+  nvs_close(handle);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+  if (err != ESP_OK || length != sizeof(stored) ||
+      stored.crc != configCrc(stored.config) || !isValidConfig(stored.config)) {
     return false;
   }
-  const uint8_t nextBandwidth = static_cast<uint8_t>(bandwidth);
-  if (testConfig.bandwidth != nextBandwidth) {
-    testConfig.bandwidth = nextBandwidth;
+  testConfig = stored.config;
+  configSaved = true;
+  return true;
+}
+
+// Called only for a validated command. Publish the new settings after commit.
+static bool commitConfig(const LoRaTestConfig &next) {
+  const bool changed = memcmp(&next, &testConfig, sizeof(next)) != 0;
+  if (!changed && configSaved) return true;
+
+  const StoredTxConfig stored = {next, configCrc(next)};
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &handle);
+  if (err == ESP_OK) {
+    err = nvs_set_blob(handle, CONFIG_KEY, &stored, sizeof(stored));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+  }
+  if (err != ESP_OK) {
+    // The flash state is uncertain. Retry on the next setter.
+    configSaved = false;
+    Serial.printf("ERR save failed\r\n");
+    return false;
+  }
+
+  if (next.bandwidth != testConfig.bandwidth ||
+      next.txPower != testConfig.txPower) {
     txConfigDirty = true;
   }
+  if (changed) displayDirty = true;
+  testConfig = next;
+  configSaved = true;
   return true;
 }
 
-static bool setTestTxPower(long power) {
-  if (power < TEST_TX_POWER_MIN_DBM || power > TEST_TX_POWER_MAX_DBM) {
-    return false;
-  }
-  const int8_t nextPower = static_cast<int8_t>(power);
-  if (testConfig.txPower != nextPower) {
-    testConfig.txPower = nextPower;
-    txConfigDirty = true;
-  }
-  return true;
+static void setRunning(bool running) {
+  if (txTestRunning == running) return;
+  txTestRunning = running;
+  sendImmediately = running;
+  displayDirty = true;
 }
 
-static bool setTestInterval(uint32_t intervalMs) {
-  if (intervalMs < TEST_INTERVAL_MIN_MS ||
-      intervalMs > TEST_INTERVAL_MAX_MS) {
-    return false;
-  }
-  testConfig.txIntervalMs = intervalMs;
-  return true;
-}
-
-static bool setHoppingEnabled(bool enabled) {
-  if (enabled &&
-      getHopChannelCount(testConfig.hopMinFrequency,
-                         testConfig.hopMaxFrequency) < 2) {
-    return false;
-  }
-  testConfig.hoppingEnabled = enabled;
-  return true;
-}
-
-static bool setHoppingRange(uint32_t minFrequency,
-                            uint32_t maxFrequency) {
-  if (minFrequency > maxFrequency ||
-      !isValidTestFrequency(minFrequency) ||
-      !isValidTestFrequency(maxFrequency)) {
-    return false;
-  }
-  if (testConfig.hoppingEnabled &&
-      getHopChannelCount(minFrequency, maxFrequency) < 2) {
-    return false;
+static void refreshDisplay(void) {
+  if (!oledReady || !displayDirty || txInProgress) return;
+  if (!configOled.responds()) {
+    oledReady = false;
+    return;
   }
 
-  testConfig.hopMinFrequency = minFrequency;
-  testConfig.hopMaxFrequency = maxFrequency;
-  return true;
+  char line[32];
+  configOled.clear();
+  configOled.drawString(2, 0, txTestRunning ? "RUN" : "STOP");
+  configOled.drawString(36, 0, testConfig.hoppingEnabled ? "HOP" : "FIXED");
+  snprintf(line, sizeof(line), "BW%ukHz",
+           static_cast<unsigned>(getTestBandwidthKhz(testConfig.bandwidth)));
+  configOled.drawString(126 - configOled.getStringWidth(line, strlen(line)),
+                        0, line);
+
+  snprintf(line, sizeof(line), "F %lu Hz",
+           static_cast<unsigned long>(testConfig.frequency));
+  configOled.drawString(2, 16, line);
+  snprintf(line, sizeof(line), "H %lu-%lu",
+           static_cast<unsigned long>(testConfig.hopMinFrequency),
+           static_cast<unsigned long>(testConfig.hopMaxFrequency));
+  configOled.drawString(2, 32, line);
+
+  snprintf(line, sizeof(line), "P %d dBm", testConfig.txPower);
+  configOled.drawString(2, 48, line);
+  snprintf(line, sizeof(line), "%lu ms",
+           static_cast<unsigned long>(testConfig.txIntervalMs));
+  configOled.drawString(126 - configOled.getStringWidth(line, strlen(line)),
+                        48, line);
+  configOled.display();
+  displayDirty = false;
 }
 
 static void applyTxConfig(void) {
@@ -287,6 +388,14 @@ static uint32_t getNextTxFrequency(void) {
   return frequency;
 }
 
+// HWCDC can leave a reply pending at the host if the final USB packet is
+// exactly 64 bytes. Drain the prefix so the last line is a separate short packet.
+static void beginLastReplyLine(void) {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  Serial.flush();
+#endif
+}
+
 static void printHelp(void) {
   Serial.printf("LoRa TX Test commands:\r\n");
   Serial.printf("\r\n");
@@ -294,6 +403,7 @@ static void printHelp(void) {
   Serial.printf("lora show\r\n");
   Serial.printf("lora start\r\n");
   Serial.printf("lora stop\r\n");
+  Serial.printf("lora reset\r\n");
   Serial.printf("\r\n");
   Serial.printf("lora freq <Hz>\r\n");
   Serial.printf(
@@ -303,6 +413,7 @@ static void printHelp(void) {
   Serial.printf("\r\n");
   Serial.printf("lora hop on\r\n");
   Serial.printf("lora hop off\r\n");
+  beginLastReplyLine();
   Serial.printf("lora hop range <minHz> <maxHz>\r\n");
 }
 
@@ -324,6 +435,7 @@ static void printCurrentConfig(void) {
                 static_cast<unsigned int>(
                     getTestBandwidthKhz(testConfig.bandwidth)));
   Serial.printf("  TX Power       : %d dBm\r\n", testConfig.txPower);
+  beginLastReplyLine();
   Serial.printf("  Interval       : %lu ms\r\n",
                 static_cast<unsigned long>(testConfig.txIntervalMs));
 }
@@ -370,10 +482,14 @@ static void processHopCommand(char **tokens, size_t tokenCount) {
       return;
     }
     const bool enabled = keywordEquals(tokens[2], "on");
-    if (!setHoppingEnabled(enabled)) {
+    if (!isValidHopRange(testConfig.hopMinFrequency, testConfig.hopMaxFrequency,
+                         enabled)) {
       Serial.printf("ERR invalid hop range\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.hoppingEnabled = enabled;
+    if (!commitConfig(next)) return;
     Serial.printf("OK HOP=%s\r\n", enabled ? "ON" : "OFF");
     return;
   }
@@ -395,10 +511,14 @@ static void processHopCommand(char **tokens, size_t tokenCount) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!setHoppingRange(minFrequency, maxFrequency)) {
+    if (!isValidHopRange(minFrequency, maxFrequency, testConfig.hoppingEnabled)) {
       Serial.printf("ERR invalid hop range\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.hopMinFrequency = minFrequency;
+    next.hopMaxFrequency = maxFrequency;
+    if (!commitConfig(next)) return;
     Serial.printf("OK HOP_RANGE=%lu-%lu\r\n",
                   static_cast<unsigned long>(minFrequency),
                   static_cast<unsigned long>(maxFrequency));
@@ -452,10 +572,7 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!txTestRunning) {
-      txTestRunning = true;
-      sendImmediately = true;
-    }
+    setRunning(true);
     Serial.printf("OK TX_TEST=RUNNING\r\n");
     return;
   }
@@ -465,9 +582,18 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    txTestRunning = false;
-    sendImmediately = false;
+    setRunning(false);
     Serial.printf("OK TX_TEST=STOPPED\r\n");
+    return;
+  }
+
+  if (keywordEquals(tokens[1], "reset")) {
+    if (tokenCount != 2) {
+      Serial.printf("ERR invalid parameter\r\n");
+      return;
+    }
+    if (!commitConfig(DEFAULT_CONFIG)) return;
+    Serial.printf("OK RESET\r\n");
     return;
   }
 
@@ -485,10 +611,13 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!setTestFrequency(frequency)) {
+    if (!isValidTestFrequency(frequency)) {
       Serial.printf("ERR invalid frequency\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.frequency = frequency;
+    if (!commitConfig(next)) return;
     Serial.printf("OK FREQ=%lu\r\n",
                   static_cast<unsigned long>(frequency));
     return;
@@ -508,10 +637,13 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!setTestBandwidth(bandwidth)) {
+    if (bandwidth > TEST_BANDWIDTH_MAX) {
       Serial.printf("ERR invalid bandwidth\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.bandwidth = static_cast<uint8_t>(bandwidth);
+    if (!commitConfig(next)) return;
     Serial.printf("OK BW=%u (%u kHz)\r\n",
                   static_cast<unsigned int>(bandwidth),
                   static_cast<unsigned int>(getTestBandwidthKhz(
@@ -533,10 +665,13 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!setTestTxPower(power)) {
+    if (!isValidTxPower(power)) {
       Serial.printf("ERR invalid tx power\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.txPower = static_cast<int8_t>(power);
+    if (!commitConfig(next)) return;
     Serial.printf("OK POWER=%ld dBm\r\n", power);
     return;
   }
@@ -555,10 +690,13 @@ static void processSerialCommand(char *command) {
       Serial.printf("ERR invalid parameter\r\n");
       return;
     }
-    if (!setTestInterval(intervalMs)) {
+    if (!isValidInterval(intervalMs)) {
       Serial.printf("ERR invalid interval\r\n");
       return;
     }
+    LoRaTestConfig next = testConfig;
+    next.txIntervalMs = intervalMs;
+    if (!commitConfig(next)) return;
     Serial.printf("OK INTERVAL=%lu ms\r\n",
                   static_cast<unsigned long>(intervalMs));
     return;
@@ -594,11 +732,14 @@ static void processSerialInput(void) {
     }
 
     if (endOfLine) {
-      if (serialIndex > 0) {
+      // Never execute a truncated command such as "lora reset\0extra".
+      if (memchr(serialBuffer, '\0', serialIndex) != nullptr) {
+        Serial.printf("ERR invalid parameter\r\n");
+      } else if (serialIndex > 0) {
         serialBuffer[serialIndex] = '\0';
         processSerialCommand(serialBuffer);
-        serialIndex = 0;
       }
+      serialIndex = 0;
       continue;
     }
 
@@ -612,36 +753,32 @@ static void processSerialInput(void) {
 }
 
 static void sendTestPacket(void) {
-  if (txConfigDirty) {
-    applyTxConfig();
-  }
-
   const uint32_t txFrequency = getNextTxFrequency();
   if (!isValidTestFrequency(txFrequency)) {
-    Serial.printf("ERR internal invalid tx frequency F=%lu\r\n",
-                  static_cast<unsigned long>(txFrequency));
-    txTestRunning = false;
-    sendImmediately = false;
+    setRunning(false);
     return;
   }
 
+  if (txConfigDirty) {
+    applyTxConfig();
+  } else if (lastTxFrequency != 0) {
+    Radio.Standby();  // Wake from warm sleep after the preceding packet.
+  }
+  // The SX1262 driver only calibrates on the first SetChannel call.
+  if (lastTxFrequency != 0 &&
+      (lastTxFrequency > 900000000U) != (txFrequency > 900000000U)) {
+    SX126xCalibrateImage(txFrequency);
+  }
   Radio.SetChannel(txFrequency);
+  lastTxFrequency = txFrequency;
 
   ++txNumber;
   snprintf(txpacket, sizeof(txpacket), "hello %lu",
            static_cast<unsigned long>(txNumber));
-  Serial.printf("TX #%lu F=%luHz BW=%u (%u kHz) P=%ddBm\r\n",
-                static_cast<unsigned long>(txNumber),
-                static_cast<unsigned long>(txFrequency),
-                static_cast<unsigned int>(testConfig.bandwidth),
-                static_cast<unsigned int>(
-                    getTestBandwidthKhz(testConfig.bandwidth)),
-                testConfig.txPower);
-
-  Radio.Send(reinterpret_cast<uint8_t *>(txpacket),
-             static_cast<uint8_t>(strlen(txpacket)));
   txInProgress = true;
   sendImmediately = false;
+  Radio.Send(reinterpret_cast<uint8_t *>(txpacket),
+             static_cast<uint8_t>(strlen(txpacket)));
 }
 
 static void processLoRaTxTest(void) {
@@ -656,48 +793,34 @@ static void processLoRaTxTest(void) {
   }
 }
 
-static void OnTxDone(void) {
+static void finishTx(void) {
+  if (!txInProgress) return;
   txInProgress = false;
   lastTxEndTime = millis();
-  Serial.printf("TX done\r\n");
-}
-
-static void OnTxTimeout(void) {
-  Radio.Sleep();
-  txInProgress = false;
-  lastTxEndTime = millis();
-  Serial.printf("TX Timeout\r\n");
+  Radio.Sleep();  // Disable the external PA on both completion and timeout.
 }
 
 void setup(void) {
   Serial.begin(SERIAL_BAUDRATE);
+  pinMode(Vext, OUTPUT);
+  digitalWrite(Vext, LOW);
   Mcu.begin(HELTEC_BOARD, SLOW_CLK_TPYE);
 
-  RadioEvents.TxDone = OnTxDone;
-  RadioEvents.TxTimeout = OnTxTimeout;
-
+  RadioEvents.TxDone = finishTx;
+  RadioEvents.TxTimeout = finishTx;
   Radio.Init(&RadioEvents);
   const uint32_t randomSeed = Radio.Random();
   srand1(randomSeed);
+  if (!loadConfig()) setRunning(false);
   applyTxConfig();
-
-  Serial.printf("LoRa TX Test Ready\r\n");
-  Serial.printf("Type:\r\n");
-  Serial.printf("  lora help\r\n");
-  Serial.printf("Current:\r\n");
-  Serial.printf("  F=%luHz\r\n",
-                static_cast<unsigned long>(testConfig.frequency));
-  Serial.printf("  BW=%u (%u kHz)\r\n",
-                static_cast<unsigned int>(testConfig.bandwidth),
-                static_cast<unsigned int>(
-                    getTestBandwidthKhz(testConfig.bandwidth)));
-  Serial.printf("  P=%d dBm\r\n", testConfig.txPower);
-  Serial.printf("  Interval=%lums\r\n",
-                static_cast<unsigned long>(testConfig.txIntervalMs));
+  oledReady = configOled.init();
+  if (oledReady) configOled.setFont(ArialMT_Plain_10);
 }
 
 void loop(void) {
   Radio.IrqProcess();
+  Mcu.timerhandler();
   processSerialInput();
+  refreshDisplay();
   processLoRaTxTest();
 }
